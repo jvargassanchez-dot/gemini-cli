@@ -5,10 +5,24 @@
  */
 
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import type { Content } from '@google/genai';
+import { Storage } from '../config/storage.js';
 import { debugLogger } from './debugLogger.js';
+
+const ERROR_REPORTS_DIR_NAME = 'error-reports';
+
+/**
+ * Returns the dedicated CLI diagnostics directory used for client error reports.
+ */
+export function getErrorReportsDir(): string {
+  return path.join(Storage.getGlobalTempDir(), ERROR_REPORTS_DIR_NAME);
+}
+
+async function writeReport(reportPath: string, content: string): Promise<void> {
+  await fs.mkdir(path.dirname(reportPath), { recursive: true, mode: 0o700 });
+  await fs.writeFile(reportPath, content, { mode: 0o600 });
+}
 
 interface ErrorReportData {
   error: { message: string; stack?: string } | { message: string };
@@ -266,18 +280,19 @@ function redactErrorContext(context: unknown): unknown {
 }
 
 /**
- * Generates an error report, writes it to a temporary file, and logs information to user
+ * Generates an error report, writes it to the CLI diagnostics directory, and logs information to user.
  * @param error The error object.
+ * @param baseMessage The initial message to log before the report path.
  * @param context The relevant context (e.g., chat history, request contents).
  * @param type A string to identify the type of error (e.g., 'startChat', 'generateJson-api').
- * @param baseMessage The initial message to log to console.error before the report path.
+ * @param reportingDir Target directory for the report file (defaults to getErrorReportsDir()).
  */
 export async function reportError(
   error: Error | unknown,
   baseMessage: string,
   context?: Content[] | Record<string, unknown> | unknown[],
   type = 'general',
-  reportingDir = os.tmpdir(), // for testing
+  reportingDir = getErrorReportsDir(), // overridable for testing
 ): Promise<void> {
   const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
   const reportFileName = `gemini-client-error-${type}-${timestamp}.json`;
@@ -329,7 +344,7 @@ export async function reportError(
       const minimalReportContent = { error: errorToReport };
       stringifiedReportContent = JSON.stringify(minimalReportContent, null, 2);
       // Still try to write the minimal report
-      await fs.writeFile(reportPath, stringifiedReportContent);
+      await writeReport(reportPath, stringifiedReportContent);
       debugLogger.error(
         `${baseMessage} Partial report (excluding context) available at: ${reportPath}`,
         error,
@@ -344,7 +359,7 @@ export async function reportError(
   }
 
   try {
-    await fs.writeFile(reportPath, stringifiedReportContent);
+    await writeReport(reportPath, stringifiedReportContent);
     debugLogger.error(
       `${baseMessage} Full report available at: ${reportPath}`,
       error,

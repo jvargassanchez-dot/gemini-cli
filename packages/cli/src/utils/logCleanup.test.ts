@@ -12,12 +12,13 @@ import {
   type Stats,
 } from 'node:fs';
 import * as path from 'node:path';
-import { cleanupBackgroundLogs } from './logCleanup.js';
+import { cleanupBackgroundLogs, cleanupErrorReports } from './logCleanup.js';
 
 vi.mock('@google/gemini-cli-core', () => ({
   ShellExecutionService: {
     getLogDir: vi.fn().mockReturnValue('/tmp/gemini/tmp/background-processes'),
   },
+  getErrorReportsDir: vi.fn().mockReturnValue('/tmp/gemini/tmp/error-reports'),
   debugLogger: {
     debug: vi.fn(),
     warn: vi.fn(),
@@ -112,5 +113,77 @@ describe('logCleanup', () => {
 
     await expect(cleanupBackgroundLogs()).resolves.not.toThrow();
     expect(fs.unlink).toHaveBeenCalled();
+  });
+
+  describe('cleanupErrorReports', () => {
+    const errorReportsDir = '/tmp/gemini/tmp/error-reports';
+
+    it('should skip cleanup if the error-reports directory does not exist', async () => {
+      vi.mocked(fs.access).mockRejectedValue(new Error('ENOENT'));
+
+      await cleanupErrorReports();
+
+      expect(fs.access).toHaveBeenCalledWith(errorReportsDir);
+      expect(fs.readdir).not.toHaveBeenCalled();
+    });
+
+    it('should delete error report JSON files older than 7 days and preserve recent or unrelated files', async () => {
+      const now = Date.now();
+      const oldTime = now - 8 * 24 * 60 * 60 * 1000;
+      const newTime = now - 1 * 24 * 60 * 60 * 1000;
+
+      const entries = [
+        { name: 'gemini-client-error-old.json', isFile: () => true },
+        { name: 'gemini-client-error-new.json', isFile: () => true },
+        { name: 'other-file.json', isFile: () => true },
+        { name: 'gemini-client-error-dir.json', isFile: () => false },
+      ] as Dirent[];
+
+      vi.mocked(fs.access).mockResolvedValue(undefined);
+      vi.mocked(
+        fs.readdir as (
+          path: PathLike,
+          options: { withFileTypes: true },
+        ) => Promise<Dirent[]>,
+      ).mockResolvedValue(entries);
+      vi.mocked(fs.stat).mockImplementation((filePath: PathLike) => {
+        const pathStr = filePath.toString();
+        if (pathStr.endsWith('gemini-client-error-old.json')) {
+          return Promise.resolve({ mtime: new Date(oldTime) } as Stats);
+        }
+        return Promise.resolve({ mtime: new Date(newTime) } as Stats);
+      });
+      vi.mocked(fs.unlink).mockResolvedValue(undefined);
+
+      await cleanupErrorReports();
+
+      expect(fs.unlink).toHaveBeenCalledTimes(1);
+      expect(fs.unlink).toHaveBeenCalledWith(
+        path.join(errorReportsDir, 'gemini-client-error-old.json'),
+      );
+    });
+
+    it('should handle errors during error report deletion gracefully', async () => {
+      const now = Date.now();
+      const oldTime = now - 8 * 24 * 60 * 60 * 1000;
+      const entries = [
+        { name: 'gemini-client-error-old.json', isFile: () => true },
+      ] as Dirent[];
+
+      vi.mocked(fs.access).mockResolvedValue(undefined);
+      vi.mocked(
+        fs.readdir as (
+          path: PathLike,
+          options: { withFileTypes: true },
+        ) => Promise<Dirent[]>,
+      ).mockResolvedValue(entries);
+      vi.mocked(fs.stat).mockResolvedValue({
+        mtime: new Date(oldTime),
+      } as Stats);
+      vi.mocked(fs.unlink).mockRejectedValue(new Error('Permission denied'));
+
+      await expect(cleanupErrorReports()).resolves.not.toThrow();
+      expect(fs.unlink).toHaveBeenCalled();
+    });
   });
 });

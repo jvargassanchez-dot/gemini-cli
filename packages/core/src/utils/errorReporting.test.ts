@@ -8,8 +8,9 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { reportError } from './errorReporting.js';
+import { reportError, getErrorReportsDir } from './errorReporting.js';
 import { debugLogger } from './debugLogger.js';
+import { Storage } from '../config/storage.js';
 
 // Use a type alias for SpyInstance as it's not directly exported
 type SpyInstance = ReturnType<typeof vi.spyOn>;
@@ -111,9 +112,10 @@ describe('reportError', () => {
     const baseMessage = 'Failed operation.';
     const context = ['some context'];
     const type = 'general';
-    const nonExistentDir = path.join(testDir, 'non-existent-dir');
+    const notADir = path.join(testDir, 'not-a-dir');
+    await fs.writeFile(notADir, 'not-a-dir');
 
-    await reportError(error, baseMessage, context, type, nonExistentDir);
+    await reportError(error, baseMessage, context, type, notADir);
 
     expect(debugLoggerErrorSpy).toHaveBeenCalledWith(
       `${baseMessage} Additionally, failed to write detailed error report:`,
@@ -269,15 +271,10 @@ describe('reportError', () => {
       nested: [{ role: 'user', parts: [{ text: 'SECRET_CONVERSATION' }] }],
       secretString: 'SECRET_RAW_PAYLOAD',
     };
-    const nonExistentDir = path.join(testDir, 'non-existent-dir');
+    const notADir = path.join(testDir, 'not-a-dir');
+    await fs.writeFile(notADir, 'not-a-dir');
 
-    await reportError(
-      error,
-      'Failed operation.',
-      context,
-      'general',
-      nonExistentDir,
-    );
+    await reportError(error, 'Failed operation.', context, 'general', notADir);
 
     const loggedText = JSON.stringify(debugLoggerErrorSpy.mock.calls);
     expect(loggedText).not.toContain('SECRET_CONVERSATION');
@@ -407,5 +404,33 @@ describe('reportError', () => {
       `${baseMessage} Full report available at: ${expectedReportPath}`,
       error,
     );
+  });
+
+  it('should default reportingDir to the dedicated error-reports directory under Storage.getGlobalTempDir()', async () => {
+    vi.spyOn(Storage, 'getGlobalTempDir').mockReturnValue(testDir);
+    const expectedDir = path.join(testDir, 'error-reports');
+    expect(getErrorReportsDir()).toBe(expectedDir);
+
+    const error = new Error('Default dir error');
+    const type = 'default-dir';
+    const expectedReportPath = path.join(
+      expectedDir,
+      `gemini-client-error-${type}-${MOCK_TIMESTAMP}.json`,
+    );
+
+    await reportError(error, 'Error occurred.', { key: 'val' }, type);
+
+    const reportContent = await fs.readFile(expectedReportPath, 'utf-8');
+    expect(JSON.parse(reportContent)).toEqual({
+      error: { message: 'Default dir error', stack: error.stack },
+      context: { key: '[REDACTED]' },
+    });
+
+    if (process.platform !== 'win32') {
+      const dirStats = await fs.stat(expectedDir);
+      const fileStats = await fs.stat(expectedReportPath);
+      expect(dirStats.mode & 0o777).toBe(0o700);
+      expect(fileStats.mode & 0o777).toBe(0o600);
+    }
   });
 });
