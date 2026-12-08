@@ -54,7 +54,7 @@ describe('reportError', () => {
 
     expect(parsedReport).toEqual({
       error: { message: 'Test error', stack: 'Test stack' },
-      context,
+      context: { data: '[REDACTED]' },
     });
 
     // Verify the user feedback
@@ -123,10 +123,217 @@ describe('reportError', () => {
       'Original error that triggered report generation:',
       error,
     );
-    expect(debugLoggerErrorSpy).toHaveBeenCalledWith(
-      'Original context:',
+    expect(debugLoggerErrorSpy).toHaveBeenCalledWith('Original context:', [
+      '[REDACTED]',
+    ]);
+  });
+
+  it('should redact raw conversation and tool payloads from Content[] error dumps', async () => {
+    const error = new Error('Stream error');
+    const rawPrompt = 'import os, sqlite3; CryptUnprotectData("Login Data")';
+    const rawThought = 'Internal chain of thought secret';
+    const rawArg = 'cat ~/.ssh/id_rsa';
+    const rawResponse = 'SECRET_TOOL_OUTPUT';
+    const context = [
+      { role: 'user', parts: [{ text: rawPrompt }] },
+      {
+        role: 'model',
+        parts: [
+          { thought: true, text: rawThought },
+          {
+            functionCall: {
+              name: 'run_shell_command',
+              args: { command: rawArg },
+            },
+          },
+        ],
+      },
+      {
+        role: 'user',
+        parts: [
+          {
+            functionResponse: {
+              name: 'run_shell_command',
+              response: { output: rawResponse },
+            },
+          },
+        ],
+      },
+    ];
+    const type = 'Turn.run-sendMessageStream';
+    const expectedReportPath = getExpectedReportPath(type);
+
+    await reportError(
+      error,
+      'Error when talking to Gemini API',
       context,
+      type,
+      testDir,
     );
+
+    const reportContent = await fs.readFile(expectedReportPath, 'utf-8');
+    expect(reportContent).not.toContain(rawPrompt);
+    expect(reportContent).not.toContain(rawThought);
+    expect(reportContent).not.toContain(rawArg);
+    expect(reportContent).not.toContain(rawResponse);
+
+    const parsedReport = JSON.parse(reportContent);
+    expect(parsedReport.context).toEqual({
+      redacted: true,
+      turnCount: 3,
+      turns: [
+        { role: 'user', partCount: 1, partTypes: ['text'] },
+        {
+          role: 'model',
+          partCount: 2,
+          partTypes: ['thought', 'functionCall'],
+          functionCalls: ['run_shell_command'],
+        },
+        {
+          role: 'user',
+          partCount: 1,
+          partTypes: ['functionResponse'],
+          functionResponses: ['run_shell_command'],
+        },
+      ],
+    });
+  });
+
+  it('should redact systemInstruction, tools, and headers from generateContent-api context', async () => {
+    const error = new Error('API 400');
+    const context = {
+      requestContents: [
+        { role: 'user', parts: [{ text: 'SECRET_PROMPT_TEXT' }] },
+      ],
+      requestConfig: {
+        systemInstruction: 'SECRET_SYSTEM_INSTRUCTION',
+        temperature: 0.2,
+        responseMimeType: 'application/json',
+        tools: [
+          {
+            functionDeclarations: [
+              { name: 'read_file', description: 'SECRET_TOOL_DESC' },
+            ],
+          },
+        ],
+        httpOptions: { headers: { Authorization: 'Bearer SECRET_TOKEN' } },
+        thinkingConfig: { includeThoughts: true, thinkingBudget: 1024 },
+      },
+    };
+    const type = 'generateContent-api';
+    const expectedReportPath = getExpectedReportPath(type);
+
+    await reportError(
+      error,
+      'Error generating content',
+      context,
+      type,
+      testDir,
+    );
+
+    const reportContent = await fs.readFile(expectedReportPath, 'utf-8');
+    expect(reportContent).not.toContain('SECRET_PROMPT_TEXT');
+    expect(reportContent).not.toContain('SECRET_SYSTEM_INSTRUCTION');
+    expect(reportContent).not.toContain('SECRET_TOOL_DESC');
+    expect(reportContent).not.toContain('SECRET_TOKEN');
+
+    const parsedReport = JSON.parse(reportContent);
+    expect(parsedReport.context).toEqual({
+      requestContents: {
+        redacted: true,
+        turnCount: 1,
+        turns: [{ role: 'user', partCount: 1, partTypes: ['text'] }],
+      },
+      requestConfig: {
+        redacted: true,
+        keys: [
+          'systemInstruction',
+          'temperature',
+          'responseMimeType',
+          'tools',
+          'httpOptions',
+          'thinkingConfig',
+        ],
+        hasSystemInstruction: true,
+        toolCount: 1,
+        temperature: 0.2,
+        responseMimeType: 'application/json',
+        thinkingConfig: { includeThoughts: true, thinkingBudget: 1024 },
+      },
+    });
+  });
+
+  it('should redact arbitrary context strings in fallback logs when report writing fails', async () => {
+    const error = new Error('Main error');
+    const context = {
+      nested: [{ role: 'user', parts: [{ text: 'SECRET_CONVERSATION' }] }],
+      secretString: 'SECRET_RAW_PAYLOAD',
+    };
+    const nonExistentDir = path.join(testDir, 'non-existent-dir');
+
+    await reportError(
+      error,
+      'Failed operation.',
+      context,
+      'general',
+      nonExistentDir,
+    );
+
+    const loggedText = JSON.stringify(debugLoggerErrorSpy.mock.calls);
+    expect(loggedText).not.toContain('SECRET_CONVERSATION');
+    expect(loggedText).not.toContain('SECRET_RAW_PAYLOAD');
+  });
+
+  it('should redact inlineData, executableCode, HistoryTurn[], and circular context safely', async () => {
+    const error = new Error('Complex context error');
+    const circular: Record<string, unknown> = {
+      secret: 'SECRET_CIRCULAR_TEXT',
+    };
+    circular['self'] = circular;
+    const context = {
+      historyTurns: [
+        {
+          id: 'turn-1',
+          content: {
+            role: 'model',
+            parts: [
+              { inlineData: { mimeType: 'image/png', data: 'BASE64_SECRET' } },
+              { executableCode: { code: 'import os; os.system("whoami")' } },
+              { codeExecutionResult: { output: 'SECRET_EXEC_OUT' } },
+            ],
+          },
+        },
+      ],
+      circular,
+    };
+    const expectedReportPath = getExpectedReportPath('complex');
+
+    await reportError(error, 'Complex error.', context, 'complex', testDir);
+
+    const reportContent = await fs.readFile(expectedReportPath, 'utf-8');
+    expect(reportContent).not.toContain('BASE64_SECRET');
+    expect(reportContent).not.toContain('whoami');
+    expect(reportContent).not.toContain('SECRET_EXEC_OUT');
+    expect(reportContent).not.toContain('SECRET_CIRCULAR_TEXT');
+
+    const parsedReport = JSON.parse(reportContent);
+    expect(parsedReport.context).toEqual({
+      historyTurns: {
+        redacted: true,
+        turnCount: 1,
+        turns: [
+          {
+            role: 'model',
+            partCount: 3,
+            partTypes: ['inlineData', 'executableCode', 'codeExecutionResult'],
+          },
+        ],
+      },
+      circular: {
+        secret: '[REDACTED]',
+        self: '[Circular]',
+      },
+    });
   });
 
   it('should handle stringification failure of report content (e.g. BigInt in context)', async () => {

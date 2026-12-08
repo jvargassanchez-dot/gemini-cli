@@ -16,6 +16,255 @@ interface ErrorReportData {
   additionalInfo?: Record<string, unknown>;
 }
 
+const MAX_REDACT_DEPTH = 6;
+
+const SAFE_CONFIG_SCALAR_KEYS = [
+  'temperature',
+  'topP',
+  'topK',
+  'maxOutputTokens',
+  'candidateCount',
+  'responseMimeType',
+  'presencePenalty',
+  'frequencyPenalty',
+  'seed',
+] as const;
+
+const SAFE_THINKING_KEYS = ['includeThoughts', 'thinkingBudget'] as const;
+
+interface RedactedTurnSummary {
+  role: string;
+  partCount: number;
+  partTypes: string[];
+  functionCalls?: string[];
+  functionResponses?: string[];
+}
+
+interface RedactedContentArraySummary {
+  redacted: true;
+  turnCount: number;
+  turns: RedactedTurnSummary[];
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isContentLike(
+  value: unknown,
+): value is { role?: unknown; parts?: unknown } {
+  if (!isPlainRecord(value)) {
+    return false;
+  }
+  const role = value['role'];
+  const parts = value['parts'];
+  const hasRole = 'role' in value && typeof role === 'string';
+  const hasParts = 'parts' in value && Array.isArray(parts);
+  return hasRole || hasParts;
+}
+
+function isHistoryTurnLike(
+  value: unknown,
+): value is { id: unknown; content: { role?: unknown; parts?: unknown } } {
+  return (
+    isPlainRecord(value) && 'id' in value && isContentLike(value['content'])
+  );
+}
+
+function classifyContentPart(part: unknown): {
+  partType: string;
+  functionCallName?: string;
+  functionResponseName?: string;
+} {
+  if (!isPlainRecord(part)) {
+    return { partType: typeof part };
+  }
+  if ('thought' in part && part['thought'] === true) {
+    return { partType: 'thought' };
+  }
+  if ('functionCall' in part && isPlainRecord(part['functionCall'])) {
+    const rawName = part['functionCall']['name'];
+    return {
+      partType: 'functionCall',
+      functionCallName: typeof rawName === 'string' ? rawName : undefined,
+    };
+  }
+  if ('functionResponse' in part && isPlainRecord(part['functionResponse'])) {
+    const rawName = part['functionResponse']['name'];
+    return {
+      partType: 'functionResponse',
+      functionResponseName: typeof rawName === 'string' ? rawName : undefined,
+    };
+  }
+  if ('inlineData' in part && part['inlineData'] != null) {
+    return { partType: 'inlineData' };
+  }
+  if ('fileData' in part && part['fileData'] != null) {
+    return { partType: 'fileData' };
+  }
+  if ('executableCode' in part && part['executableCode'] != null) {
+    return { partType: 'executableCode' };
+  }
+  if ('codeExecutionResult' in part && part['codeExecutionResult'] != null) {
+    return { partType: 'codeExecutionResult' };
+  }
+  if ('text' in part) {
+    return { partType: 'text' };
+  }
+  return { partType: 'unknown' };
+}
+
+function summarizeContentTurn(item: unknown): RedactedTurnSummary {
+  const content = isHistoryTurnLike(item)
+    ? item.content
+    : isContentLike(item)
+      ? item
+      : null;
+  const role =
+    content && typeof content.role === 'string' ? content.role : 'unknown';
+  const parts = content && Array.isArray(content.parts) ? content.parts : [];
+  const partTypes: string[] = [];
+  const functionCalls: string[] = [];
+  const functionResponses: string[] = [];
+
+  for (const part of parts) {
+    const info = classifyContentPart(part);
+    partTypes.push(info.partType);
+    if (info.functionCallName) {
+      functionCalls.push(info.functionCallName);
+    }
+    if (info.functionResponseName) {
+      functionResponses.push(info.functionResponseName);
+    }
+  }
+
+  return {
+    role,
+    partCount: parts.length,
+    partTypes,
+    ...(functionCalls.length > 0 ? { functionCalls } : {}),
+    ...(functionResponses.length > 0 ? { functionResponses } : {}),
+  };
+}
+
+function summarizeContentArray(items: unknown[]): RedactedContentArraySummary {
+  return {
+    redacted: true,
+    turnCount: items.length,
+    turns: items.map(summarizeContentTurn),
+  };
+}
+
+function summarizeRequestConfig(
+  config: Record<string, unknown>,
+): Record<string, unknown> {
+  const summary: Record<string, unknown> = {
+    redacted: true,
+    keys: Object.keys(config),
+    hasSystemInstruction: config['systemInstruction'] !== undefined,
+    toolCount: Array.isArray(config['tools']) ? config['tools'].length : 0,
+  };
+
+  for (const key of SAFE_CONFIG_SCALAR_KEYS) {
+    const val = config[key];
+    if (
+      typeof val === 'number' ||
+      typeof val === 'boolean' ||
+      (key === 'responseMimeType' && typeof val === 'string')
+    ) {
+      summary[key] = val;
+    }
+  }
+
+  if (isPlainRecord(config['thinkingConfig'])) {
+    const rawThinking = config['thinkingConfig'];
+    const thinkingSummary: Record<string, number | boolean> = {};
+    for (const key of SAFE_THINKING_KEYS) {
+      const val = rawThinking[key];
+      if (typeof val === 'number' || typeof val === 'boolean') {
+        thinkingSummary[key] = val;
+      }
+    }
+    if (Object.keys(thinkingSummary).length > 0) {
+      summary['thinkingConfig'] = thinkingSummary;
+    }
+  }
+
+  return summary;
+}
+
+function isContentArray(items: unknown[]): boolean {
+  return items.every((item) => isContentLike(item) || isHistoryTurnLike(item));
+}
+
+function redactGenericValue(
+  value: unknown,
+  seen: WeakSet<object>,
+  depth: number,
+): unknown {
+  if (value === null || value === undefined) {
+    return value;
+  }
+  if (typeof value === 'boolean' || typeof value === 'number') {
+    return value;
+  }
+  if (typeof value !== 'object') {
+    return '[REDACTED]';
+  }
+  if (seen.has(value)) {
+    return '[Circular]';
+  }
+  if (depth >= MAX_REDACT_DEPTH) {
+    return '[Truncated]';
+  }
+
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      if (value.length > 0 && isContentArray(value)) {
+        return summarizeContentArray(value);
+      }
+      return value.map((item) => redactGenericValue(item, seen, depth + 1));
+    }
+
+    if (isHistoryTurnLike(value) || isContentLike(value)) {
+      return { redacted: true, ...summarizeContentTurn(value) };
+    }
+
+    const out: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(value)) {
+      if (
+        key === 'requestContents' &&
+        Array.isArray(val) &&
+        (val.length === 0 || isContentArray(val))
+      ) {
+        out[key] = summarizeContentArray(val);
+      } else if (key === 'requestConfig' && isPlainRecord(val)) {
+        out[key] = summarizeRequestConfig(val);
+      } else {
+        out[key] = redactGenericValue(val, seen, depth + 1);
+      }
+    }
+    return out;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+/**
+ * Removes raw conversation text, system instructions, and tool payloads from
+ * error report context, preserving structural metadata for diagnostics.
+ */
+function redactErrorContext(context: unknown): unknown {
+  if (context === undefined || context === null) {
+    return context;
+  }
+  if (Array.isArray(context) && context.length > 0 && isContentArray(context)) {
+    return summarizeContentArray(context);
+  }
+  return redactGenericValue(context, new WeakSet<object>(), 0);
+}
+
 /**
  * Generates an error report, writes it to a temporary file, and logs information to user
  * @param error The error object.
@@ -49,14 +298,16 @@ export async function reportError(
     errorToReport = { message: String(error) };
   }
 
-  const reportContent: ErrorReportData = { error: errorToReport };
-
-  if (context) {
-    reportContent.context = context;
-  }
-
+  let redactedContext: unknown;
   let stringifiedReportContent: string;
   try {
+    redactedContext = context ? redactErrorContext(context) : undefined;
+    const reportContent: ErrorReportData = { error: errorToReport };
+
+    if (redactedContext !== undefined) {
+      reportContent.context = redactedContext;
+    }
+
     stringifiedReportContent = JSON.stringify(reportContent, null, 2);
   } catch (stringifyError) {
     // This can happen if context contains something like BigInt
@@ -109,24 +360,8 @@ export async function reportError(
       error,
     );
 
-    if (context) {
-      // Context was stringifiable, but writing the file failed.
-      // We already have stringifiedReportContent, but it might be too large for console.
-      // So, we try to log the original context object, and if that fails, its stringified version (truncated).
-      try {
-        debugLogger.error('Original context:', context);
-      } catch {
-        try {
-          debugLogger.error(
-            'Original context (stringified, truncated):',
-            JSON.stringify(context).substring(0, 1000),
-          );
-        } catch {
-          debugLogger.error(
-            'Original context could not be logged or stringified.',
-          );
-        }
-      }
+    if (redactedContext !== undefined) {
+      debugLogger.error('Original context:', redactedContext);
     }
   }
 }
