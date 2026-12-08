@@ -1733,6 +1733,122 @@ describe('ChatRecordingService', () => {
     });
   });
 
+  describe('Windows atomic rename retry during rewriteConversationFile', () => {
+    it('should retry renameSync on transient EBUSY, EPERM, and EACCES errors and succeed', async () => {
+      const chatsDir = path.join(testTempDir, 'chats');
+      fs.mkdirSync(chatsDir, { recursive: true });
+      const sessionFile = path.join(chatsDir, 'transient-lock.jsonl');
+      const originalBytes = '{"corrupt": true\n';
+      fs.writeFileSync(sessionFile, originalBytes);
+
+      const emitFeedbackSpy = vi
+        .spyOn(coreEvents, 'emitFeedback')
+        .mockImplementation(() => {});
+
+      const realRename = fs.renameSync;
+      let backupAttempts = 0;
+      let publishAttempts = 0;
+      vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+        if (String(to).includes('.unreadable-')) {
+          backupAttempts++;
+          if (backupAttempts === 1) {
+            throw Object.assign(new Error('EBUSY: backup locked'), {
+              code: 'EBUSY',
+            });
+          }
+        } else if (String(from).includes('.tmp-')) {
+          publishAttempts++;
+          if (publishAttempts === 1) {
+            throw Object.assign(new Error('EPERM: transient lock'), {
+              code: 'EPERM',
+            });
+          }
+          if (publishAttempts === 2) {
+            throw Object.assign(new Error('EACCES: transient av scan'), {
+              code: 'EACCES',
+            });
+          }
+        }
+        return realRename(from, to);
+      });
+
+      await expect(
+        chatRecordingService.initialize({
+          filePath: sessionFile,
+          conversation: {
+            sessionId: 'retry-success-session',
+            projectHash: 'retry-success-hash',
+            startTime: new Date().toISOString(),
+            lastUpdated: new Date().toISOString(),
+            messages: [],
+          } as unknown as ConversationRecord,
+        }),
+      ).resolves.not.toThrow();
+
+      expect(backupAttempts).toBe(2);
+      expect(publishAttempts).toBe(3);
+      expect(chatRecordingService.getConversationFilePath()).toBe(sessionFile);
+      expect(emitFeedbackSpy).not.toHaveBeenCalled();
+
+      const reloaded = await loadConversationRecord(sessionFile);
+      expect(reloaded?.sessionId).toBe('retry-success-session');
+
+      const preserved = fs
+        .readdirSync(chatsDir)
+        .filter((f) => f.startsWith('transient-lock.jsonl.unreadable-'));
+      expect(preserved).toHaveLength(1);
+      const leftovers = fs
+        .readdirSync(chatsDir)
+        .filter((f) => f.includes('.tmp-'));
+      expect(leftovers).toEqual([]);
+    });
+
+    it('should retry up to 5 attempts with unique temp filename and clean up if EBUSY persists', async () => {
+      const chatsDir = path.join(testTempDir, 'chats');
+      fs.mkdirSync(chatsDir, { recursive: true });
+      const sessionFile = path.join(chatsDir, 'persistent-ebusy.jsonl');
+
+      const emitFeedbackSpy = vi
+        .spyOn(coreEvents, 'emitFeedback')
+        .mockImplementation(() => {});
+
+      const realRename = fs.renameSync;
+      const seenTempNames: string[] = [];
+      vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+        if (String(from).includes('.tmp-')) {
+          seenTempNames.push(String(from));
+          throw Object.assign(new Error('EBUSY: still locked'), {
+            code: 'EBUSY',
+          });
+        }
+        return realRename(from, to);
+      });
+
+      await expect(
+        chatRecordingService.initialize({
+          filePath: sessionFile,
+          conversation: {
+            sessionId: 'retry-exhausted-session',
+            projectHash: 'retry-exhausted-hash',
+            startTime: new Date().toISOString(),
+            lastUpdated: new Date().toISOString(),
+            messages: [],
+          } as unknown as ConversationRecord,
+        }),
+      ).resolves.not.toThrow();
+
+      expect(seenTempNames).toHaveLength(5);
+      expect(seenTempNames[0]).toMatch(/\.tmp-\d+-test-uuid-/);
+      expect(chatRecordingService.getConversationFilePath()).toBeNull();
+      expect(emitFeedbackSpy).toHaveBeenCalledTimes(1);
+
+      const leftovers = fs
+        .readdirSync(chatsDir)
+        .filter((f) => f.includes('.tmp-'));
+      expect(leftovers).toEqual([]);
+    });
+  });
+
   describe('updateMessagesFromHistory', () => {
     beforeEach(async () => {
       await chatRecordingService.initialize();

@@ -52,6 +52,9 @@ const ENOSPC_WARNING_MESSAGE =
   'The conversation will continue but will not be saved to disk. ' +
   'Free up disk space and restart to enable recording.';
 
+const RENAME_MAX_RETRIES = 5;
+const RETRYABLE_RENAME_ERROR_CODES = new Set(['EBUSY', 'EPERM', 'EACCES']);
+
 function hasProperty<T extends string>(
   obj: unknown,
   prop: T,
@@ -790,7 +793,7 @@ export class ChatRecordingService {
             messages: [...(resumedSessionData.conversation.messages ?? [])],
           };
           this.projectHash = this.cachedConversation.projectHash;
-          this.rewriteConversationFile(this.cachedConversation);
+          await this.rewriteConversationFile(this.cachedConversation);
           this.rebuildIndexAndWindow(this.cachedConversation.messages);
         }
       } else {
@@ -1010,11 +1013,35 @@ export class ChatRecordingService {
   }
 
   /**
+   * Renames a file with exponential backoff on transient file-lock errors
+   * common on Windows while antivirus scanners or indexers hold handles open.
+   */
+  private async renameWithRetry(from: string, to: string): Promise<void> {
+    for (let attempt = 0; attempt < RENAME_MAX_RETRIES; attempt++) {
+      try {
+        fs.renameSync(from, to);
+        return;
+      } catch (error) {
+        const code = isNodeError(error) ? error.code : undefined;
+        const isRetryable =
+          typeof code === 'string' && RETRYABLE_RENAME_ERROR_CODES.has(code);
+        if (!isRetryable || attempt === RENAME_MAX_RETRIES - 1) {
+          throw error;
+        }
+        const delayMs = Math.pow(2, attempt) * 50;
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+    }
+  }
+
+  /**
    * Rewrites the session file from an in-memory record. Any existing
    * (unreadable) file is preserved alongside rather than destroyed, and the
    * new file is written atomically (temp file + rename).
    */
-  private rewriteConversationFile(conversation: ConversationRecord): void {
+  private async rewriteConversationFile(
+    conversation: ConversationRecord,
+  ): Promise<void> {
     if (!this.conversationFile) return;
     this.isCacheDirty = true;
     this.fullConversationCache = null;
@@ -1043,7 +1070,7 @@ export class ChatRecordingService {
       if (fs.existsSync(this.conversationFile)) {
         const backup = `${this.conversationFile}.unreadable-${Date.now()}`;
         try {
-          fs.renameSync(this.conversationFile, backup);
+          await this.renameWithRetry(this.conversationFile, backup);
           debugLogger.warn(
             `Preserved the unreadable session file at ${backup}.`,
           );
@@ -1055,10 +1082,10 @@ export class ChatRecordingService {
         }
       }
 
-      const tempFile = `${this.conversationFile}.tmp-${process.pid}`;
+      const tempFile = `${this.conversationFile}.tmp-${process.pid}-${randomUUID()}`;
       try {
         fs.writeFileSync(tempFile, content);
-        fs.renameSync(tempFile, this.conversationFile);
+        await this.renameWithRetry(tempFile, this.conversationFile);
       } catch (error) {
         // The rename did not complete, so the temp file would be left behind.
         try {
