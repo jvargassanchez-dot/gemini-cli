@@ -26,6 +26,28 @@ export function isNodeError(error: unknown): error is NodeJS.ErrnoException {
   return error instanceof Error && 'code' in error;
 }
 
+const NON_FATAL_FS_ERROR_CODES = new Set([
+  'ENOSPC',
+  'EACCES',
+  'EPERM',
+  'EBUSY',
+  'ENOENT',
+]);
+
+/**
+ * Checks whether an error represents a non-fatal filesystem permission, lock,
+ * missing-path, or disk-space condition (ENOSPC, EACCES, EPERM, EBUSY, ENOENT).
+ */
+export function isNonFatalFsError(
+  error: unknown,
+): error is NodeJS.ErrnoException {
+  return (
+    isNodeError(error) &&
+    typeof error.code === 'string' &&
+    NON_FATAL_FS_ERROR_CODES.has(error.code)
+  );
+}
+
 /**
  * Checks if an error is an AbortError.
  */

@@ -9,8 +9,35 @@ import path from 'node:path';
 import type { Content } from '@google/genai';
 import { Storage } from '../config/storage.js';
 import { debugLogger } from './debugLogger.js';
+import { isNodeError, isNonFatalFsError } from './errors.js';
+import { coreEvents } from './events.js';
 
 const ERROR_REPORTS_DIR_NAME = 'error-reports';
+let hasWarnedReportWriteFailure = false;
+
+/**
+ * Resets warning state between unit test runs.
+ * @internal
+ */
+export function resetErrorReportingWarningForTesting(): void {
+  hasWarnedReportWriteFailure = false;
+}
+
+function emitReportWriteWarningIfNeeded(
+  error: unknown,
+  reportPath: string,
+): void {
+  if (hasWarnedReportWriteFailure || !isNonFatalFsError(error)) {
+    return;
+  }
+  hasWarnedReportWriteFailure = true;
+  const code = isNodeError(error) && error.code ? error.code : 'I/O error';
+  coreEvents.emitFeedback(
+    'warning',
+    `Unable to write error report (${code}) to ${path.dirname(reportPath)}. ` +
+      'Diagnostics are reduced for this session.',
+  );
+}
 
 /**
  * Returns the dedicated CLI diagnostics directory used for client error reports.
@@ -354,6 +381,7 @@ export async function reportError(
         `${baseMessage} Failed to write even a minimal error report:`,
         minimalWriteError,
       );
+      emitReportWriteWarningIfNeeded(minimalWriteError, reportPath);
     }
     return;
   }
@@ -378,5 +406,7 @@ export async function reportError(
     if (redactedContext !== undefined) {
       debugLogger.error('Original context:', redactedContext);
     }
+
+    emitReportWriteWarningIfNeeded(writeError, reportPath);
   }
 }

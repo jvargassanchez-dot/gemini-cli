@@ -55,6 +55,7 @@ import type { Part } from '@google/genai';
 import type { Config } from '../config/config.js';
 import { getProjectHash } from '../utils/paths.js';
 import type { HistoryTurn } from '../core/agentChatHistory.js';
+import { coreEvents } from '../utils/events.js';
 
 vi.mock('../utils/paths.js');
 vi.mock('node:crypto', async (importOriginal) => {
@@ -1549,27 +1550,186 @@ describe('ChatRecordingService', () => {
       expect(chatRecordingService.getConversationFilePath()).toBeNull();
     });
 
-    it('should still throw for non-ENOSPC errors', async () => {
+    it('should still throw for unhandled filesystem errors', async () => {
       await chatRecordingService.initialize();
 
-      const otherError = new Error('Permission denied');
-      (otherError as NodeJS.ErrnoException).code = 'EACCES';
+      const otherError = new Error('Input/output error');
+      (otherError as NodeJS.ErrnoException).code = 'EIO';
 
+      const prevAppend = vi.mocked(fs.appendFileSync).getMockImplementation();
       vi.mocked(fs.appendFileSync).mockImplementation(() => {
         throw otherError;
       });
 
-      // Should throw for non-ENOSPC errors
-      expect(() =>
-        chatRecordingService.recordMessage({
-          type: 'user',
-          content: 'Hello',
-          model: 'gemini-pro',
-        }),
-      ).toThrow('Permission denied');
+      try {
+        // Should throw for unhandled filesystem errors
+        expect(() =>
+          chatRecordingService.recordMessage({
+            type: 'user',
+            content: 'Hello',
+            model: 'gemini-pro',
+          }),
+        ).toThrow('Input/output error');
 
-      // Recording should NOT be disabled for non-ENOSPC errors (file path still exists)
-      expect(chatRecordingService.getConversationFilePath()).not.toBeNull();
+        // Recording should NOT be disabled for unhandled errors (file path still exists)
+        expect(chatRecordingService.getConversationFilePath()).not.toBeNull();
+      } finally {
+        vi.mocked(fs.appendFileSync).mockImplementation(prevAppend!);
+      }
+    });
+  });
+
+  describe('non-fatal filesystem error resilience (EACCES, EPERM, EBUSY, ENOENT)', () => {
+    it.each(['EACCES', 'EPERM', 'EBUSY', 'ENOSPC'])(
+      'should disable recording non-fatally and emit one warning when %s occurs in initialize',
+      async (code) => {
+        const emitFeedbackSpy = vi
+          .spyOn(coreEvents, 'emitFeedback')
+          .mockImplementation(() => {});
+        const fsError = Object.assign(new Error(`${code}: blocked`), { code });
+        const prevMkdir = vi.mocked(fs.mkdirSync).getMockImplementation();
+        vi.mocked(fs.mkdirSync).mockImplementation(() => {
+          throw fsError;
+        });
+
+        try {
+          await expect(
+            chatRecordingService.initialize(),
+          ).resolves.not.toThrow();
+          expect(chatRecordingService.getConversationFilePath()).toBeNull();
+          expect(emitFeedbackSpy).toHaveBeenCalledTimes(1);
+          expect(emitFeedbackSpy).toHaveBeenCalledWith(
+            'warning',
+            expect.stringContaining('Chat recording disabled'),
+          );
+        } finally {
+          vi.mocked(fs.mkdirSync).mockImplementation(prevMkdir!);
+        }
+      },
+    );
+
+    it.each(['EACCES', 'EPERM', 'EBUSY', 'ENOENT'])(
+      'should disable recording once, remain safe under re-entrant feedback, and emit a single warning on %s during appendRecord',
+      async (code) => {
+        await chatRecordingService.initialize();
+
+        let reentrantId: string | undefined;
+        const emitFeedbackSpy = vi
+          .spyOn(coreEvents, 'emitFeedback')
+          .mockImplementation(() => {
+            reentrantId = chatRecordingService.recordMessage({
+              type: 'warning',
+              content: 'Re-entrant UI warning record',
+              model: 'gemini-pro',
+            });
+          });
+
+        const fsError = Object.assign(new Error(`${code}: quarantined`), {
+          code,
+        });
+        const prevAppend = vi.mocked(fs.appendFileSync).getMockImplementation();
+        vi.mocked(fs.appendFileSync).mockImplementation(() => {
+          throw fsError;
+        });
+
+        try {
+          const msgId = chatRecordingService.recordMessage({
+            type: 'user',
+            content: 'Hello',
+            model: 'gemini-pro',
+          });
+          expect(msgId).toBeTruthy();
+          expect(reentrantId).toBeTruthy();
+          expect(chatRecordingService.getConversationFilePath()).toBeNull();
+          expect(chatRecordingService.getConversation()).toBeNull();
+
+          expect(() =>
+            chatRecordingService.recordToolCalls('gemini-pro', []),
+          ).not.toThrow();
+
+          expect(emitFeedbackSpy).toHaveBeenCalledTimes(1);
+          expect(emitFeedbackSpy).toHaveBeenCalledWith(
+            'warning',
+            expect.stringContaining('Chat recording disabled'),
+          );
+        } finally {
+          vi.mocked(fs.appendFileSync).mockImplementation(prevAppend!);
+        }
+      },
+    );
+
+    it('should recover cleanly when appendFileSync hits ENOENT once and mkdir + retry succeeds', async () => {
+      await chatRecordingService.initialize();
+      const emitFeedbackSpy = vi
+        .spyOn(coreEvents, 'emitFeedback')
+        .mockImplementation(() => {});
+
+      const actualFs =
+        await vi.importActual<typeof import('node:fs')>('node:fs');
+      const prevAppend = vi.mocked(fs.appendFileSync).getMockImplementation();
+      let failedOnce = false;
+      vi.mocked(fs.appendFileSync).mockImplementation((file, data, options) => {
+        if (!failedOnce) {
+          failedOnce = true;
+          throw Object.assign(new Error('ENOENT: missing dir'), {
+            code: 'ENOENT',
+          });
+        }
+        return actualFs.appendFileSync(file, data, options);
+      });
+
+      try {
+        expect(() =>
+          chatRecordingService.recordMessage({
+            type: 'user',
+            content: 'Recovered after ENOENT',
+            model: 'gemini-pro',
+          }),
+        ).not.toThrow();
+        expect(chatRecordingService.getConversationFilePath()).not.toBeNull();
+        expect(emitFeedbackSpy).not.toHaveBeenCalled();
+      } finally {
+        vi.mocked(fs.appendFileSync).mockImplementation(prevAppend!);
+      }
+    });
+
+    it('should handle EACCES during rewriteConversationFile without throwing and clean up temp files', async () => {
+      const chatsDir = path.join(testTempDir, 'chats');
+      fs.mkdirSync(chatsDir, { recursive: true });
+      const sessionFile = path.join(chatsDir, 'rewrite-eacces.jsonl');
+      const emitFeedbackSpy = vi
+        .spyOn(coreEvents, 'emitFeedback')
+        .mockImplementation(() => {});
+
+      const realRename = fs.renameSync;
+      vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
+        if (String(from).includes('.tmp-')) {
+          throw Object.assign(new Error('EACCES: permission denied'), {
+            code: 'EACCES',
+          });
+        }
+        return realRename(from, to);
+      });
+
+      await expect(
+        chatRecordingService.initialize({
+          filePath: sessionFile,
+          conversation: {
+            sessionId: 'eacces-rewrite-session',
+            projectHash: 'eacces-rewrite-hash',
+            startTime: new Date().toISOString(),
+            lastUpdated: new Date().toISOString(),
+            messages: [],
+          } as unknown as ConversationRecord,
+        }),
+      ).resolves.not.toThrow();
+
+      expect(chatRecordingService.getConversationFilePath()).toBeNull();
+      expect(emitFeedbackSpy).toHaveBeenCalledTimes(1);
+      const leftovers = fs
+        .readdirSync(chatsDir)
+        .filter((f) => f.includes('.tmp-'));
+      expect(leftovers).toEqual([]);
     });
   });
 

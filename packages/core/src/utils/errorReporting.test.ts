@@ -8,8 +8,13 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { reportError, getErrorReportsDir } from './errorReporting.js';
+import {
+  reportError,
+  getErrorReportsDir,
+  resetErrorReportingWarningForTesting,
+} from './errorReporting.js';
 import { debugLogger } from './debugLogger.js';
+import { coreEvents } from './events.js';
 import { Storage } from '../config/storage.js';
 
 // Use a type alias for SpyInstance as it's not directly exported
@@ -21,6 +26,7 @@ describe('reportError', () => {
   const MOCK_TIMESTAMP = '2025-01-01T00-00-00-000Z';
 
   beforeEach(async () => {
+    resetErrorReportingWarningForTesting();
     // Create a temporary directory for logs
     testDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gemini-report-test-'));
     vi.resetAllMocks();
@@ -432,5 +438,76 @@ describe('reportError', () => {
       expect(dirStats.mode & 0o777).toBe(0o700);
       expect(fileStats.mode & 0o777).toBe(0o600);
     }
+  });
+
+  describe('non-fatal filesystem write error handling', () => {
+    beforeEach(() => {
+      resetErrorReportingWarningForTesting();
+    });
+
+    it.each(['EACCES', 'EPERM', 'EBUSY', 'ENOENT', 'ENOSPC'])(
+      'should not throw and should emit a single warning on %s report write failure',
+      async (code) => {
+        const emitFeedbackSpy = vi
+          .spyOn(coreEvents, 'emitFeedback')
+          .mockImplementation(() => {});
+        const writeError = Object.assign(new Error(`${code}: write blocked`), {
+          code,
+        });
+        vi.spyOn(fs, 'writeFile').mockRejectedValue(writeError);
+
+        await expect(
+          reportError(
+            new Error('First API error'),
+            'Failed.',
+            { a: 'secret' },
+            'Turn.run-sendMessageStream',
+            testDir,
+          ),
+        ).resolves.not.toThrow();
+
+        await expect(
+          reportError(
+            new Error('Second API error'),
+            'Failed again.',
+            { b: 'secret' },
+            'Turn.run-sendMessageStream',
+            testDir,
+          ),
+        ).resolves.not.toThrow();
+
+        expect(emitFeedbackSpy).toHaveBeenCalledTimes(1);
+        expect(emitFeedbackSpy).toHaveBeenCalledWith(
+          'warning',
+          expect.stringContaining(code),
+        );
+      },
+    );
+
+    it('should also emit a warning on non-fatal minimal fallback write failure', async () => {
+      const emitFeedbackSpy = vi
+        .spyOn(coreEvents, 'emitFeedback')
+        .mockImplementation(() => {});
+      const ebusyError = Object.assign(new Error('EBUSY: file locked'), {
+        code: 'EBUSY',
+      });
+      vi.spyOn(fs, 'writeFile').mockRejectedValue(ebusyError);
+
+      await expect(
+        reportError(
+          new Error('Main error'),
+          'Failed.',
+          { a: BigInt(1) },
+          'bigint-fail',
+          testDir,
+        ),
+      ).resolves.not.toThrow();
+
+      expect(emitFeedbackSpy).toHaveBeenCalledTimes(1);
+      expect(emitFeedbackSpy).toHaveBeenCalledWith(
+        'warning',
+        expect.stringContaining('EBUSY'),
+      );
+    });
   });
 });

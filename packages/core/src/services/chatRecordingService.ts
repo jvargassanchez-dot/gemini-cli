@@ -9,7 +9,8 @@ import { getProjectHash } from '../utils/paths.js';
 import path from 'node:path';
 import * as fs from 'node:fs';
 import { sanitizeFilenamePart } from '../utils/fileUtils.js';
-import { isNodeError } from '../utils/errors.js';
+import { isNodeError, isNonFatalFsError } from '../utils/errors.js';
+import { coreEvents } from '../utils/events.js';
 import {
   deleteSessionArtifactsAsync,
   deleteStoredSession,
@@ -700,6 +701,7 @@ export class ChatRecordingService {
   private fullConversationCache: WeakRef<ConversationRecord> | null = null;
   private isCacheDirty = true;
   private ensuredConversationDir: string | null = null;
+  private hasWarnedRecordingDisabled = false;
 
   constructor(context: AgentLoopContext) {
     this.context = context;
@@ -893,14 +895,34 @@ export class ChatRecordingService {
       this.queuedThoughts = [];
       this.queuedTokens = null;
     } catch (error) {
-      if (isNodeError(error) && error.code === 'ENOSPC') {
-        this.conversationFile = null;
-        debugLogger.warn(ENOSPC_WARNING_MESSAGE);
+      if (isNonFatalFsError(error)) {
+        this.disableRecording(error);
         return;
       }
       debugLogger.error('Error initializing chat recording service:', error);
       throw error;
     }
+  }
+
+  private disableRecording(error: unknown): void {
+    // Clear the file target before emitting feedback so re-entrant callers
+    // (such as UI history managers logging the warning) short-circuit safely.
+    this.conversationFile = null;
+    if (this.hasWarnedRecordingDisabled) {
+      return;
+    }
+    this.hasWarnedRecordingDisabled = true;
+
+    const warningMessage =
+      isNodeError(error) && error.code === 'ENOSPC'
+        ? ENOSPC_WARNING_MESSAGE
+        : `Chat recording disabled (${
+            isNodeError(error) && error.code ? error.code : 'I/O error'
+          }): Unable to write session history to disk. ` +
+          'The conversation will continue in memory for this session.';
+
+    debugLogger.warn(warningMessage);
+    coreEvents.emitFeedback('warning', warningMessage);
   }
 
   private indexMessage(msg: MessageRecord): void {
@@ -979,9 +1001,8 @@ export class ChatRecordingService {
         }
       }
     } catch (error) {
-      if (isNodeError(error) && error.code === 'ENOSPC') {
-        this.conversationFile = null;
-        debugLogger.warn(ENOSPC_WARNING_MESSAGE);
+      if (isNonFatalFsError(error)) {
+        this.disableRecording(error);
       } else {
         throw error;
       }
@@ -1048,9 +1069,8 @@ export class ChatRecordingService {
         throw error;
       }
     } catch (error) {
-      if (isNodeError(error) && error.code === 'ENOSPC') {
-        this.conversationFile = null;
-        debugLogger.warn(ENOSPC_WARNING_MESSAGE);
+      if (isNonFatalFsError(error)) {
+        this.disableRecording(error);
       } else {
         throw error;
       }
@@ -1135,6 +1155,10 @@ export class ChatRecordingService {
       this.updateMetadata({ lastUpdated: new Date().toISOString() });
       return msg.id;
     } catch (error) {
+      if (isNonFatalFsError(error)) {
+        this.disableRecording(error);
+        return message.id || randomUUID();
+      }
       debugLogger.error('Error saving message to chat history.', error);
       throw error;
     }
@@ -1188,6 +1212,10 @@ export class ChatRecordingService {
         this.queuedTokens = tokens;
       }
     } catch (error) {
+      if (isNonFatalFsError(error)) {
+        this.disableRecording(error);
+        return;
+      }
       debugLogger.error(
         'Error updating message tokens in chat history.',
         error,
@@ -1279,6 +1307,10 @@ export class ChatRecordingService {
         this.pushMessage(targetMsg);
       }
     } catch (error) {
+      if (isNonFatalFsError(error)) {
+        this.disableRecording(error);
+        return;
+      }
       debugLogger.error(
         'Error adding tool call to message in chat history.',
         error,
@@ -1762,6 +1794,10 @@ export class ChatRecordingService {
         });
       }
     } catch (error) {
+      if (isNonFatalFsError(error)) {
+        this.disableRecording(error);
+        return;
+      }
       debugLogger.error(
         'Error updating conversation history from memory.',
         error,
